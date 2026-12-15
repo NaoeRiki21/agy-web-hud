@@ -2,7 +2,7 @@
 // @name         agy-web-hud (Antigravity Remote Control Token HUD)
 // @namespace    https://antigravity.google.com/
 // @version      3.0.0
-// @description  精简嵌入�?Antigravity Remote Control 输入框模型选择栏下方（类似 agy-hud），零遮挡实时显�?Input / Output / Cache / Context Token 用量
+// @description  精简嵌入到 Antigravity Remote Control 输入框模型选择栏下方（类似 agy-hud），零遮挡实时显示 Input / Output / Cache / Context Token 用量
 // @author       NaoeRiki21
 // @license      MIT
 // @match        https://antigravity.google.com/*
@@ -462,7 +462,7 @@
 
   function renderPayload(data) {
     state.lastPayload = data;
-    const connLabel = state.transport === 'ws' ? 'WebSocket 实时' : state.transport === 'lp' ? 'Long-Poll 实时' : '连接�?;
+    const connLabel = state.transport === 'ws' ? 'WebSocket 实时' : state.transport === 'lp' ? 'Long-Poll 实时' : '连接中';
 
     if (!data || data.status === 'not_found_locally' || data.status === 'empty') {
       dot.className = 'dot warn';
@@ -473,7 +473,7 @@
         (data && data.message) ||
         (data && data.status === 'empty'
           ? '等待首个模型响应...'
-          : '当前会话无本地日志（可点右侧 URL 切至 AUTO�?);
+          : '当前会话无本地日志（可点右侧 URL 切至 AUTO）');
       stepEl.textContent = '';
       return;
     }
@@ -488,28 +488,28 @@
     const step = data.lastStep || {};
 
     inPart.lastChild.textContent = fmtTokens(sess.inputTokens);
-    inPart.title = `累计新增输入(未缓�?: ${fmtExact(sess.inputTokens)}\n累计总输�?含缓�?: ${fmtExact(sess.promptTokens)}`;
+    inPart.title = `累计新增输入(未缓存): ${fmtExact(sess.inputTokens)}\n累计总输入(含缓存): ${fmtExact(sess.promptTokens)}`;
 
     outPart.lastChild.textContent = fmtTokens(sess.outputTokens);
-    outPart.title = `累计输出: ${fmtExact(sess.outputTokens)} tokens\n总调用次�? ${data.plannerSteps || 0}`;
+    outPart.title = `累计输出: ${fmtExact(sess.outputTokens)} tokens\n总调用次数: ${data.plannerSteps || 0}`;
 
     cachePart.lastChild.textContent = `${fmtTokens(sess.cacheReadTokens)} (${sess.cacheHitRate || 0}%)`;
-    cachePart.title = `累计缓存命中读取: ${fmtExact(sess.cacheReadTokens)} tokens\n平均缓存命中�? ${sess.cacheHitRate || 0}%`;
+    cachePart.title = `累计缓存命中读取: ${fmtExact(sess.cacheReadTokens)} tokens\n平均缓存命中率: ${sess.cacheHitRate || 0}%`;
 
     ctxText.textContent = `${fmtTokens(ctx.tokens)}/${fmtTokens(ctx.limit)}`;
     ctxPct.textContent = `${ctx.percent}%`;
-    ctxSeg.title = `当前上下文精确�? ${fmtExact(ctx.tokens)} / ${fmtExact(ctx.limit)} tokens`;
+    ctxSeg.title = `当前上下文精确值: ${fmtExact(ctx.tokens)} / ${fmtExact(ctx.limit)} tokens`;
 
     barFill.style.width = `${Math.min(100, Math.max(0, ctx.percent || 0))}%`;
     barFill.className = ctx.percent >= 85 ? 'bar-fill crit' : ctx.percent >= 60 ? 'bar-fill warn' : 'bar-fill';
 
     stepEl.textContent = `#${data.lastStepIndex || 0}`;
     stepEl.title =
-      `最近一�?(Step #${step.stepIndex || 0})\n` +
+      `最近一步 (Step #${step.stepIndex || 0})\n` +
       `新增输入: ${fmtExact(step.inputTokens)}\n` +
       `缓存读取: ${fmtExact(step.cacheReadTokens)}\n` +
       `输出: ${fmtExact(step.outputTokens)}\n` +
-      `本步命中�? ${step.cacheHitRate || 0}%`;
+      `本步命中率: ${step.cacheHitRate || 0}%`;
   }
 
   // ---------------------------------------------------------------------------
