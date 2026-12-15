@@ -1,0 +1,43 @@
+# agy-web-hud
+
+在 **Antigravity CLI (`agy`) Remote Control 网页版** 输入框下方，实时显示当前对话的 **Input / Output / Cache / Context** Token 用量（类似 `agy-hud` 状态栏）。
+
+零依赖 Node.js 本地服务 + Tampermonkey 用户脚本。所有数据只在本机 `127.0.0.1` 流转，不联网上传。
+
+```
+● In 304k · Out 72.7k · Cache 3.88M (92.7%) | CTX 166k/1.05M [██░░░░] 15.9%   #92 [URL]
+```
+
+## 工作原理
+
+- **数据源**：增量读取本地 `~/.gemini/antigravity-cli/brain/<conversation-id>/.system_generated/logs/transcript.jsonl` 中 `PLANNER_RESPONSE` 记录的 `input_tokens` / `cache_read_tokens` / `output_tokens` / `model`。
+  - Remote Control 网页走加密 WebChannel/WebRTC，网页端拿不到明文 usage，所以采用本地日志方案。
+- **本地服务**：`server.js` 监听 `127.0.0.1:17891`，提供 WebSocket 推送与 HTTP 长轮询（被页面 CSP 拦截 WebSocket 时油猴脚本自动降级）。
+- **用户脚本**：解析网页 URL 中的对话 ID，把状态条嵌入输入框卡片下方（找不到输入框时退化为右下角胶囊）。`URL / AUTO` 按钮切换「跟随当前网页对话 / 本机最新活跃对话」。
+
+> 仅适用于 `agy` 与浏览器在**同一台机器**上；对话在远端主机运行时本机没有日志，HUD 会提示无本地日志。
+
+## 安装
+
+要求：Node.js 18+（使用内置模块，无需 `npm install`）、Chrome + Tampermonkey。
+
+1. 启动服务：`node server.js`（Windows 可双击 `start-hud.bat`，后台静默运行用 `start-hud-hidden.vbs`，停止用 `stop-hud.bat`）。
+2. Tampermonkey 新建脚本，粘贴 `agy-web-hud.user.js` 并保存；首次访问 `127.0.0.1` 时选择「始终允许」。
+3. Chrome 138+ 需在 `chrome://extensions` 里打开 Tampermonkey 的「允许运行用户脚本」。
+4. 打开/刷新 `https://antigravity.google.com/` 的 Remote Control 页面。
+
+## 配置
+
+| 环境变量 | 默认 | 说明 |
+| --- | --- | --- |
+| `AGY_WEB_HUD_PORT` | `17891` | 服务端口（修改后需同步修改脚本内 `SERVER_PORT`） |
+| `AGY_DATA_DIR` | 自动探测 | agy 数据目录 |
+
+## 隐私与安全
+
+- 服务仅绑定 `127.0.0.1`，不读取对话正文，只提取 token 计数、模型名、步骤号与对话标题。
+- HTTP 接口带 `Access-Control-Allow-Origin: *`，同机其它网页理论上可读取这些统计数据（不含对话内容）。
+
+## 许可证
+
+MIT
