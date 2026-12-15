@@ -1,11 +1,12 @@
 // ==UserScript==
 // @name         agy-web-hud (Antigravity Remote Control Token HUD)
 // @namespace    https://antigravity.google.com/
-// @version      3.0.1
+// @version      3.1.0
 // @description  精简嵌入到 Antigravity Remote Control 输入框模型选择栏下方（类似 agy-hud），零遮挡实时显示 Input / Output / Cache / Context Token 用量
 // @author       NaoeRiki21
 // @license      MIT
 // @match        https://antigravity.google.com/*
+// @match        https://antigravity.static.usercontent.goog/*
 // @grant        GM_xmlhttpRequest
 // @grant        GM_getValue
 // @grant        GM_setValue
@@ -17,52 +18,9 @@
 (function () {
   'use strict';
 
-  if (window.top !== window.self) return;
-  if (document.getElementById('agy-web-hud-host')) return;
-
-  const SERVER_HOST = '127.0.0.1';
-  const SERVER_PORT = 17891;
-  const HTTP_BASE = `http://${SERVER_HOST}:${SERVER_PORT}`;
-  const WS_BASE = `ws://${SERVER_HOST}:${SERVER_PORT}/ws`;
+  const TOP_ORIGIN = 'https://antigravity.google.com';
+  const IFRAME_ORIGIN = 'https://antigravity.static.usercontent.goog';
   const UUID_RE = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i;
-
-  const STORE_FOLLOW = 'agy_web_hud_mode_v1'; // 'url' | 'auto'
-
-  const state = {
-    followMode: GM_getValue(STORE_FOLLOW, 'url') === 'auto' ? 'auto' : 'url',
-    currentCid: 'auto',
-    transport: 'init', // 'ws' | 'lp' | 'offline' | 'init'
-    wsBlocked: false,
-    ws: null,
-    pollReq: null,
-    pollTimer: null,
-    reconnectTimer: null,
-    lastRev: '',
-    lastPayload: null,
-    mountMode: 'none', // 'inline-after' | 'inline-inside' | 'fallback'
-    anchorCard: null,
-  };
-
-  // ---------------------------------------------------------------------------
-  // Formatting & URL Helpers
-  // ---------------------------------------------------------------------------
-
-  function fmtTokens(n) {
-    const val = Number(n) || 0;
-    if (val >= 999950) {
-      const s = (val / 1e6).toFixed(val >= 10e6 ? 1 : 2).replace(/\.?0+$/, '');
-      return `${s}M`;
-    }
-    if (val >= 999.5) {
-      const s = (val / 1e3).toFixed(val >= 100e3 ? 0 : 1).replace(/\.0$/, '');
-      return s === '1000' ? '1M' : `${s}k`;
-    }
-    return String(Math.round(val));
-  }
-
-  function fmtExact(n) {
-    return (Number(n) || 0).toLocaleString('en-US');
-  }
 
   function extractConversationIdFromUrl(href) {
     try {
@@ -82,9 +40,136 @@
     return 'auto';
   }
 
+  // ===========================================================================
+  // PART 1: Top Frame Bridge (https://antigravity.google.com/*)
+  // Remote Control renders the actual UI inside a cross-origin iframe
+  // (https://antigravity.static.usercontent.goog/web/...).
+  // The top frame renders ZERO UI; it only relays the URL conversation-id to
+  // its child iframe via per-tab postMessage.
+  // ===========================================================================
+
+  if (location.origin === TOP_ORIGIN && window.top === window.self) {
+    let lastSentCid = null;
+
+    function broadcastCid(force = false) {
+      const cid = extractConversationIdFromUrl(location.href);
+      if (!force && cid === lastSentCid) return;
+      lastSentCid = cid;
+      const frames = document.querySelectorAll('iframe');
+      for (const frame of frames) {
+        try {
+          if (frame.src && frame.src.startsWith(IFRAME_ORIGIN) && frame.contentWindow) {
+            frame.contentWindow.postMessage({ type: 'AGY_WEB_HUD_CID', cid }, IFRAME_ORIGIN);
+          }
+        } catch {}
+      }
+    }
+
+    window.addEventListener('message', (ev) => {
+      if (ev.origin !== IFRAME_ORIGIN) return;
+      if (ev.data && ev.data.type === 'AGY_WEB_HUD_REQ_CID') {
+        const cid = extractConversationIdFromUrl(location.href);
+        lastSentCid = cid;
+        try {
+          ev.source.postMessage({ type: 'AGY_WEB_HUD_CID', cid }, IFRAME_ORIGIN);
+        } catch {}
+      }
+    });
+
+    const origPush = history.pushState;
+    history.pushState = function (...args) {
+      const r = origPush.apply(this, args);
+      broadcastCid(false);
+      return r;
+    };
+    const origReplace = history.replaceState;
+    history.replaceState = function (...args) {
+      const r = origReplace.apply(this, args);
+      broadcastCid(false);
+      return r;
+    };
+    window.addEventListener('popstate', () => broadcastCid(false));
+    window.addEventListener('hashchange', () => broadcastCid(false));
+    setInterval(() => broadcastCid(false), 1000);
+    setTimeout(() => broadcastCid(true), 800);
+    return;
+  }
+
+  // ===========================================================================
+  // PART 2: Real UI Iframe (https://antigravity.static.usercontent.goog/*)
+  // Mounts the inline agy-hud status line directly underneath the composer card.
+  // ===========================================================================
+
+  if (location.origin !== IFRAME_ORIGIN) return;
+  if (document.getElementById('agy-web-hud-host')) return;
+
+  const SERVER_HOST = '127.0.0.1';
+  const SERVER_PORT = 17891;
+  const HTTP_BASE = `http://${SERVER_HOST}:${SERVER_PORT}`;
+  const WS_BASE = `ws://${SERVER_HOST}:${SERVER_PORT}/ws`;
+  const STORE_FOLLOW = 'agy_web_hud_mode_v1'; // 'url' | 'auto'
+
+  const state = {
+    followMode: GM_getValue(STORE_FOLLOW, 'url') === 'auto' ? 'auto' : 'url',
+    topCid: 'auto',
+    currentCid: 'auto',
+    transport: 'init', // 'ws' | 'lp' | 'offline' | 'init'
+    wsBlocked: false,
+    ws: null,
+    pollReq: null,
+    pollTimer: null,
+    reconnectTimer: null,
+    lastRev: '',
+    lastPayload: null,
+    mountMode: 'none', // 'inline-after' | 'inline-inside' | 'none'
+    anchorCard: null,
+  };
+
+  // ---------------------------------------------------------------------------
+  // Formatting Helpers
+  // ---------------------------------------------------------------------------
+
+  function fmtTokens(n) {
+    const val = Number(n) || 0;
+    if (val >= 999950) {
+      const s = (val / 1e6).toFixed(val >= 10e6 ? 1 : 2).replace(/\.?0+$/, '');
+      return `${s}M`;
+    }
+    if (val >= 999.5) {
+      const s = (val / 1e3).toFixed(val >= 100e3 ? 0 : 1).replace(/\.0$/, '');
+      return s === '1000' ? '1M' : `${s}k`;
+    }
+    return String(Math.round(val));
+  }
+
+  function fmtExact(n) {
+    return (Number(n) || 0).toLocaleString('en-US');
+  }
+
   function getDesiredCid() {
     if (state.followMode === 'auto') return 'auto';
+    if (state.topCid && state.topCid !== 'auto') return state.topCid;
     return extractConversationIdFromUrl(location.href);
+  }
+
+  // Receive per-tab conversation-id from top frame (antigravity.google.com)
+  window.addEventListener('message', (ev) => {
+    if (ev.origin !== TOP_ORIGIN) return;
+    if (ev.data && ev.data.type === 'AGY_WEB_HUD_CID') {
+      const next = typeof ev.data.cid === 'string' && ev.data.cid ? ev.data.cid : 'auto';
+      if (next !== state.topCid) {
+        state.topCid = next;
+        syncConversationId(false);
+      }
+    }
+  });
+
+  function requestTopCid() {
+    try {
+      if (window.parent && window.parent !== window) {
+        window.parent.postMessage({ type: 'AGY_WEB_HUD_REQ_CID' }, TOP_ORIGIN);
+      }
+    } catch {}
   }
 
   // ---------------------------------------------------------------------------
@@ -117,32 +202,23 @@
       align-items: center;
       justify-content: space-between;
       flex-wrap: wrap;
-      gap: 6px 12px;
-      padding: 5px 10px 3px;
-      font-size: 11.5px;
+      gap: 3px 10px;
+      padding: 4px 10px 2px;
+      font-size: 11px;
       line-height: 1.4;
       font-variant-numeric: tabular-nums;
       color: #94a3b8;
       user-select: none;
     }
     .line.inside {
-      padding: 5px 12px 6px;
+      padding: 4px 12px 6px;
       border-top: 1px solid rgba(148, 163, 184, 0.14);
-    }
-    .line.fallback {
-      padding: 5px 10px;
-      border-radius: 999px;
-      background: rgba(15, 18, 28, 0.88);
-      backdrop-filter: blur(12px);
-      -webkit-backdrop-filter: blur(12px);
-      border: 1px solid rgba(148, 163, 184, 0.22);
-      box-shadow: 0 6px 18px rgba(0, 0, 0, 0.36);
     }
     .left {
       display: flex;
       align-items: center;
       flex-wrap: wrap;
-      gap: 4px 8px;
+      gap: 3px 7px;
       min-width: 0;
     }
     .right {
@@ -179,19 +255,14 @@
     .c-dim { color: #64748b; }
     .c-warn { color: #fde68a; }
     .c-err { color: #fca5a5; }
-    .bar-wrap {
-      display: inline-flex;
-      align-items: center;
-      gap: 2px;
-      vertical-align: middle;
-    }
     .bar-bg {
-      width: 60px;
-      height: 6px;
+      width: 52px;
+      height: 5px;
       border-radius: 3px;
       background: rgba(148, 163, 184, 0.18);
       overflow: hidden;
       display: inline-block;
+      vertical-align: middle;
     }
     .bar-fill {
       height: 100%;
@@ -227,7 +298,6 @@
   const dot = el('span', 'dot');
   const noticeEl = el('span', 'hidden');
 
-  // Token segment: In / Out / Cache
   const tokSeg = el('span', 'seg');
   const inPart = el('span', '');
   inPart.append(el('span', 'c-dim', 'In '), el('span', 'c-in', '--'));
@@ -239,20 +309,16 @@
 
   const sep1 = el('span', 'sep', '|');
 
-  // Context segment: CTX 166k/1.05M [====  ] 15.9%
   const ctxSeg = el('span', 'seg');
   const ctxText = el('span', 'c-ctx', '--');
-  const barWrap = el('span', 'bar-wrap');
   const barBg = el('span', 'bar-bg');
   const barFill = el('span', 'bar-fill');
   barBg.appendChild(barFill);
-  barWrap.appendChild(barBg);
   const ctxPct = el('span', '', '0%');
-  ctxSeg.append(el('span', 'c-dim', 'CTX'), ctxText, barWrap, ctxPct);
+  ctxSeg.append(el('span', 'c-dim', 'CTX'), ctxText, barBg, ctxPct);
 
   left.append(dot, noticeEl, tokSeg, sep1, ctxSeg);
 
-  // Right: compact last step + URL/AUTO toggle
   const stepEl = el('span', 'c-dim', '');
   const modeBtn = el('button', 'mode-btn', state.followMode === 'url' ? 'URL' : 'AUTO');
   modeBtn.title = '切换追踪：URL（跟随当前网页对话） / AUTO（本地最新活跃对话）';
@@ -270,15 +336,14 @@
   });
 
   // ---------------------------------------------------------------------------
-  // Smart Composer Discovery & Inline Embedding (zero overlay, zero page hacks)
+  // Composer Card Discovery (runs inside real UI iframe, zero floating overlay)
   // ---------------------------------------------------------------------------
 
   const INPUT_SELECTOR =
-    'textarea, input[type="text"], input:not([type]), [contenteditable=""], [contenteditable="true"], [contenteditable="plaintext-only"], [role="textbox"]';
+    'textarea, [contenteditable=""], [contenteditable="true"], [contenteditable="plaintext-only"], [role="textbox"]';
   const MODEL_BTN_RE = /claude|gemini|gpt|sonnet|opus|haiku|flash|pro\b|hydrogen|neon|carbon|argon/i;
   const HINT_RE = /ask|anything|mention|message|prompt|actions/i;
 
-  // Walk document + every open shadow root (iterative, bounded) and collect matches.
   function deepQueryAll(selector) {
     const out = [];
     const stack = [document];
@@ -311,24 +376,33 @@
 
     for (const node of deepQueryAll(INPUT_SELECTOR)) {
       const rect = node.getBoundingClientRect();
-      if (rect.width < 120 || rect.height < 14 || rect.height > vh * 0.6) continue;
+      if (rect.width < 120 || rect.height < 14 || rect.height > vh * 0.65) continue;
       if (rect.bottom < vh * 0.25 || rect.top > vh) continue;
       if (!isVisible(node, rect)) continue;
 
       let score = rect.bottom * 2 + Math.min(rect.width, 900) * 0.3;
-      const hint = (node.getAttribute('placeholder') || '') + ' ' + (node.getAttribute('aria-label') || '') + ' ' + (node.getAttribute('data-placeholder') || '');
+      const hint =
+        (node.getAttribute('placeholder') || '') +
+        ' ' +
+        (node.getAttribute('aria-label') || '') +
+        ' ' +
+        (node.getAttribute('data-placeholder') || '') +
+        ' ' +
+        (node.textContent || '').slice(0, 80);
       if (HINT_RE.test(hint)) score += 5000;
       if (node === document.activeElement || node.contains(document.activeElement)) score += 800;
-      // Bonus: a model-picker button lives close by (inside the same composer card)
+
+      // Strong signal: model selector button sits inside the same composer card
       let anc = node.parentElement;
-      for (let i = 0; i < 6 && anc; i++, anc = anc.parentElement) {
+      for (let i = 0; i < 7 && anc; i++, anc = anc.parentElement) {
         const btns = anc.querySelectorAll('button, [role="button"], [role="combobox"]');
         let hit = false;
         for (const b of btns) {
           if (MODEL_BTN_RE.test(b.textContent || '')) { hit = true; break; }
         }
-        if (hit) { score += 3000; break; }
+        if (hit) { score += 4000; break; }
       }
+
       if (score > bestScore) {
         bestScore = score;
         best = node;
@@ -343,36 +417,44 @@
       (parseFloat(cs.borderTopWidth) || 0) +
       (parseFloat(cs.borderBottomWidth) || 0) +
       (parseFloat(cs.borderLeftWidth) || 0);
-    const hasBg = cs.backgroundColor && cs.backgroundColor !== 'rgba(0, 0, 0, 0)' && cs.backgroundColor !== 'transparent';
+    const hasBg =
+      cs.backgroundColor &&
+      cs.backgroundColor !== 'rgba(0, 0, 0, 0)' &&
+      cs.backgroundColor !== 'transparent';
     const hasShadow = cs.boxShadow && cs.boxShadow !== 'none';
     return br >= 6 || bw > 0 || hasBg || hasShadow;
   }
 
   function findComposerCard(inputEl) {
     const vh = window.innerHeight || 800;
-    const vw = window.innerWidth || 1200;
     let cur = inputEl.parentElement;
     let bestCard = null;
+    let bestWithModelBtn = null;
 
-    for (let depth = 0; depth < 8 && cur && cur !== document.body && cur !== document.documentElement; depth++) {
+    for (let depth = 0; depth < 9 && cur && cur !== document.body && cur !== document.documentElement; depth++) {
       const rect = cur.getBoundingClientRect();
-      // Stop climbing if container becomes the whole chat pane
-      if (rect.height > Math.min(340, vh * 0.5)) break;
-      if (rect.width > vw * 0.96 && bestCard) break;
+      // Stop climbing if container spans most of the viewport height (chat pane / page shell)
+      if (rect.height > Math.min(520, vh * 0.65)) break;
 
       const btns = cur.querySelectorAll('button, [role="button"], [role="combobox"]');
-      if (btns.length >= 1) {
-        const cs = getComputedStyle(cur);
-        if (hasVisualBox(cs)) {
-          bestCard = cur;
-        } else if (!bestCard && btns.length >= 2) {
-          bestCard = cur;
-        }
+      let hasModelBtn = false;
+      for (const b of btns) {
+        if (MODEL_BTN_RE.test(b.textContent || '')) { hasModelBtn = true; break; }
+      }
+
+      const cs = getComputedStyle(cur);
+      if (hasModelBtn && hasVisualBox(cs)) {
+        // Keep the tightest bordered/rounded box that wraps BOTH input and model selector
+        if (!bestWithModelBtn) bestWithModelBtn = cur;
+      } else if (btns.length >= 1 && hasVisualBox(cs)) {
+        bestCard = cur;
+      } else if (!bestCard && btns.length >= 2) {
+        bestCard = cur;
       }
       cur = cur.parentElement;
     }
 
-    return bestCard;
+    return bestWithModelBtn || bestCard;
   }
 
   function applyInlineAlignment(card, inside) {
@@ -392,18 +474,16 @@
       `margin-left:${mLeft};margin-right:${mRight};margin-top:2px;`;
   }
 
-  // No composer found: never float over the page. Keep the HUD detached/hidden and retry.
-  function applyFallbackMount() {
-    state.mountMode = 'fallback';
+  function detachWhenNoComposer() {
+    state.mountMode = 'none';
     state.anchorCard = null;
     if (host.isConnected) host.remove();
-    scheduleMountCheck(1000);
+    scheduleMountCheck(900);
   }
 
   function ensureMountedUnderComposer() {
     if (!document.body) return;
 
-    // Fast path: already mounted on a live composer card
     if (
       state.anchorCard &&
       state.anchorCard.isConnected &&
@@ -416,18 +496,20 @@
 
     const inputEl = findComposerInput();
     if (!inputEl) {
-      applyFallbackMount();
+      detachWhenNoComposer();
       return;
     }
 
     const card = findComposerCard(inputEl);
-    if (!card || !card.parentElement) {
-      applyFallbackMount();
+    if (!card) {
+      detachWhenNoComposer();
       return;
     }
 
-    const parentCs = getComputedStyle(card.parentElement);
+    const parent = card.parentElement;
+    const parentCs = parent ? getComputedStyle(parent) : null;
     const parentIsHorizontal =
+      !parent ||
       (parentCs.display.includes('flex') && !parentCs.flexDirection.startsWith('column')) ||
       parentCs.display.includes('grid');
 
@@ -657,7 +739,7 @@
     else if (!state.ws) connectWebSocket();
   }
 
-  // Hook SPA navigation
+  // Hook SPA navigation inside the iframe as well
   const origPushState = history.pushState;
   history.pushState = function (...args) {
     const ret = origPushState.apply(this, args);
@@ -672,18 +754,22 @@
   };
   window.addEventListener('popstate', () => syncConversationId(false));
   window.addEventListener('hashchange', () => syncConversationId(false));
-  setInterval(() => syncConversationId(false), 1200);
+  setInterval(() => {
+    requestTopCid();
+    syncConversationId(false);
+  }, 1500);
 
-  // Boot & observe SPA re-renders
+  // Boot & observe SPA re-renders inside the UI iframe
   function boot() {
     if (!document.body) {
       setTimeout(boot, 150);
       return;
     }
+    requestTopCid();
     ensureMountedUnderComposer();
 
     const mo = new MutationObserver(() => {
-      if (!host.isConnected || state.mountMode === 'fallback') {
+      if (!host.isConnected) {
         scheduleMountCheck(250);
       }
     });

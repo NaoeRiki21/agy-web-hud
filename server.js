@@ -46,20 +46,22 @@ const DATA_DIR = resolveDataDir();
 const BRAIN_DIR = path.join(DATA_DIR, 'brain');
 const ANNOTATIONS_DIR = path.join(DATA_DIR, 'annotations');
 
-function inferContextLimit(modelId) {
+function inferContextLimit(modelId, observedTokens = 0) {
   const m = String(modelId || '').toLowerCase();
-  if (!m) return 1_048_576;
-  if (m.includes('claude') || m.includes('sonnet') || m.includes('opus') || m.includes('haiku')) {
-    return m.includes('1m') ? 1_000_000 : 200_000;
+  let limit = 1_048_576;
+  if (!m) {
+    limit = 1_048_576;
+  } else if (m.includes('claude') || m.includes('sonnet') || m.includes('opus') || m.includes('haiku')) {
+    limit = m.includes('1m') || /sonnet-5|opus-5|sonnet-4\.6|opus-4\.6/.test(m) ? 1_000_000 : 200_000;
+  } else if (m.includes('gpt-5') || m.includes('o3') || m.includes('o4')) {
+    limit = 400_000;
+  } else if (m.includes('gpt')) {
+    limit = 128_000;
   }
-  if (m.includes('gpt-5') || m.includes('o3') || m.includes('o4')) {
-    return 400_000;
+  if (observedTokens > limit) {
+    return observedTokens > 1_000_000 ? 2_000_000 : 1_000_000;
   }
-  if (m.includes('gpt')) {
-    return 128_000;
-  }
-  // Gemini 3/4 family default: 1M context window
-  return 1_048_576;
+  return limit;
 }
 
 function formatModelDisplay(modelId) {
@@ -368,7 +370,7 @@ function buildPayload(requestedCid) {
       : 0;
 
   const contextTokens = state.lastStep ? state.lastStep.contextTokens : 0;
-  const contextLimit = inferContextLimit(state.model);
+  const contextLimit = inferContextLimit(state.model, contextTokens);
   const contextPercent =
     contextLimit > 0 ? Number(Math.min(100, (contextTokens / contextLimit) * 100).toFixed(1)) : 0;
 
