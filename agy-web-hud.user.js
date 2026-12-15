@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         agy-web-hud (Antigravity Remote Control Token HUD)
 // @namespace    https://antigravity.google.com/
-// @version      3.0.0
+// @version      3.0.1
 // @description  精简嵌入到 Antigravity Remote Control 输入框模型选择栏下方（类似 agy-hud），零遮挡实时显示 Input / Output / Cache / Context Token 用量
 // @author       NaoeRiki21
 // @license      MIT
@@ -273,44 +273,62 @@
   // Smart Composer Discovery & Inline Embedding (zero overlay, zero page hacks)
   // ---------------------------------------------------------------------------
 
-  function collectInputs(root, out, depth = 0) {
-    if (!root || depth > 4) return;
-    try {
-      const nodes = root.querySelectorAll('textarea, [contenteditable="true"], [role="textbox"]');
-      for (const n of nodes) {
-        if (n === host || host.contains(n)) continue;
-        out.push(n);
-      }
-      if (depth < 2) {
-        const all = root.querySelectorAll('*');
-        const cap = Math.min(all.length, 250);
-        for (let i = 0; i < cap; i++) {
-          if (all[i].shadowRoot && all[i] !== host) {
-            collectInputs(all[i].shadowRoot, out, depth + 1);
-          }
+  const INPUT_SELECTOR =
+    'textarea, input[type="text"], input:not([type]), [contenteditable=""], [contenteditable="true"], [contenteditable="plaintext-only"], [role="textbox"]';
+  const MODEL_BTN_RE = /claude|gemini|gpt|sonnet|opus|haiku|flash|pro\b|hydrogen|neon|carbon|argon/i;
+  const HINT_RE = /ask|anything|mention|message|prompt|actions/i;
+
+  // Walk document + every open shadow root (iterative, bounded) and collect matches.
+  function deepQueryAll(selector) {
+    const out = [];
+    const stack = [document];
+    let roots = 0;
+    while (stack.length && roots++ < 300) {
+      const r = stack.pop();
+      try {
+        for (const n of r.querySelectorAll(selector)) {
+          if (n !== host && !host.contains(n)) out.push(n);
         }
-      }
-    } catch {}
+        for (const e of r.querySelectorAll('*')) {
+          if (e.shadowRoot && e !== host) stack.push(e.shadowRoot);
+        }
+      } catch {}
+    }
+    return out;
+  }
+
+  function isVisible(node, rect) {
+    if (rect.width < 1 || rect.height < 1) return false;
+    const cs = getComputedStyle(node);
+    return cs.visibility !== 'hidden' && cs.display !== 'none' && parseFloat(cs.opacity) !== 0;
   }
 
   function findComposerInput() {
     if (!document.body) return null;
     const vh = window.innerHeight || 800;
-    const candidates = [];
-    collectInputs(document.body, candidates, 0);
-
     let best = null;
-    let bestScore = -1;
+    let bestScore = -Infinity;
 
-    for (const node of candidates) {
+    for (const node of deepQueryAll(INPUT_SELECTOR)) {
       const rect = node.getBoundingClientRect();
-      if (rect.width < 160 || rect.height < 16 || rect.height > vh * 0.55) continue;
-      if (rect.bottom < vh * 0.42 || rect.top > vh) continue;
-      const cs = getComputedStyle(node);
-      if (cs.visibility === 'hidden' || cs.display === 'none') continue;
+      if (rect.width < 120 || rect.height < 14 || rect.height > vh * 0.6) continue;
+      if (rect.bottom < vh * 0.25 || rect.top > vh) continue;
+      if (!isVisible(node, rect)) continue;
 
-      // Prefer the widest, lowest-positioned input on screen (the main chat composer)
-      const score = rect.bottom * 2 + rect.width * 0.5;
+      let score = rect.bottom * 2 + Math.min(rect.width, 900) * 0.3;
+      const hint = (node.getAttribute('placeholder') || '') + ' ' + (node.getAttribute('aria-label') || '') + ' ' + (node.getAttribute('data-placeholder') || '');
+      if (HINT_RE.test(hint)) score += 5000;
+      if (node === document.activeElement || node.contains(document.activeElement)) score += 800;
+      // Bonus: a model-picker button lives close by (inside the same composer card)
+      let anc = node.parentElement;
+      for (let i = 0; i < 6 && anc; i++, anc = anc.parentElement) {
+        const btns = anc.querySelectorAll('button, [role="button"], [role="combobox"]');
+        let hit = false;
+        for (const b of btns) {
+          if (MODEL_BTN_RE.test(b.textContent || '')) { hit = true; break; }
+        }
+        if (hit) { score += 3000; break; }
+      }
       if (score > bestScore) {
         bestScore = score;
         best = node;
@@ -374,16 +392,12 @@
       `margin-left:${mLeft};margin-right:${mRight};margin-top:2px;`;
   }
 
+  // No composer found: never float over the page. Keep the HUD detached/hidden and retry.
   function applyFallbackMount() {
-    if (state.mountMode === 'fallback' && host.isConnected) return;
     state.mountMode = 'fallback';
     state.anchorCard = null;
-    line.className = 'line fallback';
-    host.style.cssText =
-      'position:fixed;z-index:2147483646;bottom:10px;right:14px;width:auto;max-width:calc(100vw - 28px);pointer-events:auto;';
-    if (host.parentElement !== document.documentElement) {
-      document.documentElement.appendChild(host);
-    }
+    if (host.isConnected) host.remove();
+    scheduleMountCheck(1000);
   }
 
   function ensureMountedUnderComposer() {
