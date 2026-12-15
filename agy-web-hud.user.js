@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         agy-web-hud (Antigravity Remote Control Token HUD)
 // @namespace    https://antigravity.google.com/
-// @version      3.1.0
+// @version      3.1.1
 // @description  精简嵌入到 Antigravity Remote Control 输入框模型选择栏下方（类似 agy-hud），零遮挡实时显示 Input / Output / Cache / Context Token 用量
 // @author       NaoeRiki21
 // @license      MIT
@@ -256,15 +256,17 @@
     .c-warn { color: #fde68a; }
     .c-err { color: #fca5a5; }
     .bar-bg {
-      width: 52px;
+      width: 56px;
       height: 5px;
       border-radius: 3px;
-      background: rgba(148, 163, 184, 0.18);
+      background: rgba(148, 163, 184, 0.2);
       overflow: hidden;
-      display: inline-block;
+      display: inline-flex;
+      align-items: stretch;
       vertical-align: middle;
     }
     .bar-fill {
+      display: block;
       height: 100%;
       width: 0%;
       border-radius: 3px;
@@ -596,8 +598,9 @@
     ctxPct.textContent = `${ctx.percent}%`;
     ctxSeg.title = `当前上下文精确值: ${fmtExact(ctx.tokens)} / ${fmtExact(ctx.limit)} tokens`;
 
-    barFill.style.width = `${Math.min(100, Math.max(0, ctx.percent || 0))}%`;
-    barFill.className = ctx.percent >= 85 ? 'bar-fill crit' : ctx.percent >= 60 ? 'bar-fill warn' : 'bar-fill';
+    const pct = Math.min(100, Math.max(0, ctx.percent || 0));
+    barFill.style.width = pct > 0 ? `max(2px, ${pct}%)` : '0%';
+    barFill.className = pct >= 85 ? 'bar-fill crit' : pct >= 60 ? 'bar-fill warn' : 'bar-fill';
 
     stepEl.textContent = `#${data.lastStepIndex || 0}`;
     stepEl.title =
