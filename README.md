@@ -21,7 +21,7 @@
 
 要求：Node.js 18+（使用内置模块，无需 `npm install`）、Chrome + Tampermonkey。
 
-1. 启动服务：`node server.js`（Windows 可双击 `start-hud.bat`，后台静默运行用 `start-hud-hidden.vbs`，停止用 `stop-hud.bat`）。
+1. 启动服务：`node server.js`（Windows 可双击 `start-hud.bat`，后台静默运行用 `start-hud-hidden.vbs`，一键配置开机自启运行 `install-autostart.bat`，停止用 `stop-hud.bat`）。
 2. Tampermonkey 新建脚本，粘贴 `agy-web-hud.user.js` 并保存；首次访问 `127.0.0.1` 时选择「始终允许」。
 3. Chrome 138+ 需在 `chrome://extensions` 里打开 Tampermonkey 的「允许运行用户脚本」。
 4. 打开/刷新 `https://antigravity.google.com/` 的 Remote Control 页面。
