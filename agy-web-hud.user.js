@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         agy-web-hud (Antigravity Remote Control Token HUD)
 // @namespace    https://antigravity.google.com/
-// @version      3.1.1
-// @description  精简嵌入到 Antigravity Remote Control 输入框模型选择栏下方（类似 agy-hud），零遮挡实时显示 Input / Output / Cache / Context Token 用量
+// @version      3.2.0
+// @description  原生嵌入 Antigravity Remote Control 输入框下方，支持悬停/点击弹出「Token 用量」与「上下文已用分段占比」双详单卡片
 // @author       NaoeRiki21
 // @license      MIT
 // @match        https://antigravity.google.com/*
@@ -42,10 +42,6 @@
 
   // ===========================================================================
   // PART 1: Top Frame Bridge (https://antigravity.google.com/*)
-  // Remote Control renders the actual UI inside a cross-origin iframe
-  // (https://antigravity.static.usercontent.goog/web/...).
-  // The top frame renders ZERO UI; it only relays the URL conversation-id to
-  // its child iframe via per-tab postMessage.
   // ===========================================================================
 
   if (location.origin === TOP_ORIGIN && window.top === window.self) {
@@ -97,7 +93,6 @@
 
   // ===========================================================================
   // PART 2: Real UI Iframe (https://antigravity.static.usercontent.goog/*)
-  // Mounts the inline agy-hud status line directly underneath the composer card.
   // ===========================================================================
 
   if (location.origin !== IFRAME_ORIGIN) return;
@@ -113,7 +108,7 @@
     followMode: GM_getValue(STORE_FOLLOW, 'url') === 'auto' ? 'auto' : 'url',
     topCid: 'auto',
     currentCid: 'auto',
-    transport: 'init', // 'ws' | 'lp' | 'offline' | 'init'
+    transport: 'init',
     wsBlocked: false,
     ws: null,
     pollReq: null,
@@ -121,25 +116,37 @@
     reconnectTimer: null,
     lastRev: '',
     lastPayload: null,
-    mountMode: 'none', // 'inline-after' | 'inline-inside' | 'none'
+    mountMode: 'none',
     anchorCard: null,
+    activeCard: null, // 'tok' | 'ctx' | null
+    pinnedCard: null, // 'tok' | 'ctx' | null
+    hideTimer: 0,
   };
 
   // ---------------------------------------------------------------------------
   // Formatting Helpers
   // ---------------------------------------------------------------------------
 
-  function fmtTokens(n) {
+  function fmtShort(n, upper = true) {
     const val = Number(n) || 0;
+    const mUnit = 'M';
+    const kUnit = upper ? 'K' : 'k';
     if (val >= 999950) {
       const s = (val / 1e6).toFixed(val >= 10e6 ? 1 : 2).replace(/\.?0+$/, '');
-      return `${s}M`;
+      return `${s}${mUnit}`;
     }
     if (val >= 999.5) {
       const s = (val / 1e3).toFixed(val >= 100e3 ? 0 : 1).replace(/\.0$/, '');
-      return s === '1000' ? '1M' : `${s}k`;
+      return s === '1000' ? `1${mUnit}` : `${s}${kUnit}`;
     }
     return String(Math.round(val));
+  }
+
+  function fmtLimit(n) {
+    const val = Number(n) || 0;
+    if (val >= 999950 && val <= 1100000) return '1M';
+    if (val >= 1950000 && val <= 2150000) return '2M';
+    return fmtShort(val, true);
   }
 
   function fmtExact(n) {
@@ -152,7 +159,6 @@
     return extractConversationIdFromUrl(location.href);
   }
 
-  // Receive per-tab conversation-id from top frame (antigravity.google.com)
   window.addEventListener('message', (ev) => {
     if (ev.origin !== TOP_ORIGIN) return;
     if (ev.data && ev.data.type === 'AGY_WEB_HUD_CID') {
@@ -173,8 +179,10 @@
   }
 
   // ---------------------------------------------------------------------------
-  // Shadow DOM Inline Statusline (agy-hud style, zero innerHTML)
+  // Safe DOM + SVG Helpers (zero innerHTML for Google Trusted Types CSP)
   // ---------------------------------------------------------------------------
+
+  const SVG_NS = 'http://www.w3.org/2000/svg';
 
   function el(tag, className, text) {
     const node = document.createElement(tag);
@@ -182,6 +190,30 @@
     if (text !== undefined && text !== null) node.textContent = text;
     return node;
   }
+
+  function createCoinStackIcon(size = 14) {
+    const svg = document.createElementNS(SVG_NS, 'svg');
+    svg.setAttribute('width', String(size));
+    svg.setAttribute('height', String(size));
+    svg.setAttribute('viewBox', '0 0 16 16');
+    svg.setAttribute('fill', 'none');
+    svg.style.flexShrink = '0';
+
+    const make = (tag, attrs) => {
+      const n = document.createElementNS(SVG_NS, tag);
+      for (const [k, v] of Object.entries(attrs)) n.setAttribute(k, v);
+      svg.appendChild(n);
+    };
+    const stroke = 'currentColor';
+    make('ellipse', { cx: '8', cy: '4', rx: '5.5', ry: '2.1', stroke, 'stroke-width': '1.3' });
+    make('path', { d: 'M2.5 4v4c0 1.16 2.46 2.1 5.5 2.1s5.5-.94 5.5-2.1V4', stroke, 'stroke-width': '1.3' });
+    make('path', { d: 'M2.5 8v4c0 1.16 2.46 2.1 5.5 2.1s5.5-.94 5.5-2.1V8', stroke, 'stroke-width': '1.3' });
+    return svg;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Shadow DOM Inline Bar + Dual Popover Cards
+  // ---------------------------------------------------------------------------
 
   const host = document.createElement('div');
   host.id = 'agy-web-hud-host';
@@ -194,31 +226,34 @@
       display: block;
       width: 100%;
       box-sizing: border-box;
-      font-family: ui-monospace, SFMono-Regular, "Cascadia Code", "JetBrains Mono", Menlo, Consolas, "PingFang SC", "Microsoft YaHei", monospace;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Microsoft YaHei", sans-serif;
     }
     * { box-sizing: border-box; }
+    .mono {
+      font-family: ui-monospace, SFMono-Regular, "Cascadia Code", "JetBrains Mono", Menlo, Consolas, monospace;
+      font-variant-numeric: tabular-nums;
+    }
     .line {
       display: flex;
       align-items: center;
       justify-content: space-between;
       flex-wrap: wrap;
-      gap: 3px 10px;
-      padding: 4px 10px 2px;
-      font-size: 11px;
+      gap: 4px 10px;
+      padding: 4px 8px 2px;
+      font-size: 11.5px;
       line-height: 1.4;
-      font-variant-numeric: tabular-nums;
-      color: #94a3b8;
+      color: #9ca3af;
       user-select: none;
     }
     .line.inside {
-      padding: 4px 12px 6px;
-      border-top: 1px solid rgba(148, 163, 184, 0.14);
+      padding: 5px 12px 6px;
+      border-top: 1px solid rgba(255, 255, 255, 0.08);
     }
     .left {
       display: flex;
       align-items: center;
       flex-wrap: wrap;
-      gap: 3px 7px;
+      gap: 4px 6px;
       min-width: 0;
     }
     .right {
@@ -238,43 +273,64 @@
     .dot.live { background: #34d399; box-shadow: 0 0 5px rgba(52, 211, 153, 0.65); }
     .dot.warn { background: #fbbf24; }
     .dot.off  { background: #f87171; }
-    .seg {
+    .trigger {
       display: inline-flex;
       align-items: center;
-      gap: 4px;
+      gap: 5px;
+      padding: 2px 6px;
+      border-radius: 6px;
+      cursor: pointer;
       white-space: nowrap;
+      transition: background 0.14s ease, color 0.14s ease;
+    }
+    .trigger:hover, .trigger.active {
+      background: rgba(255, 255, 255, 0.07);
+      color: #f3f4f6;
     }
     .sep {
-      color: rgba(148, 163, 184, 0.35);
-      user-select: none;
+      color: rgba(156, 163, 175, 0.3);
+      font-size: 11px;
     }
-    .c-in { color: #60a5fa; font-weight: 600; }
-    .c-out { color: #c084fc; font-weight: 600; }
-    .c-cache { color: #34d399; font-weight: 600; }
-    .c-ctx { color: #cbd5e1; font-weight: 600; }
-    .c-dim { color: #64748b; }
+    .tok-total { color: #e5e7eb; font-weight: 600; }
+    .tok-hit { color: #34d399; font-weight: 600; font-size: 11px; }
+    .ctx-pct { color: #e5e7eb; font-weight: 600; }
+    .ctx-ratio { color: #9ca3af; font-size: 11px; }
+    .c-dim { color: #6b7280; }
     .c-warn { color: #fde68a; }
     .c-err { color: #fca5a5; }
-    .bar-bg {
-      width: 56px;
-      height: 5px;
-      border-radius: 3px;
-      background: rgba(148, 163, 184, 0.2);
-      overflow: hidden;
+
+    /* Multi-segment stacked context bar (shared by inline mini bar & popover card) */
+    .seg-bar {
       display: inline-flex;
       align-items: stretch;
+      gap: 1.5px;
+      border-radius: 999px;
+      background: rgba(255, 255, 255, 0.11);
+      overflow: hidden;
       vertical-align: middle;
     }
-    .bar-fill {
+    .seg-bar.mini {
+      width: 60px;
+      height: 5px;
+    }
+    .seg-bar.full {
+      width: 100%;
+      height: 6px;
+      gap: 2px;
+      margin: 10px 0 12px;
+    }
+    .seg-fill {
       display: block;
       height: 100%;
-      width: 0%;
-      border-radius: 3px;
-      background: #34d399;
-      transition: width 0.25s ease, background-color 0.25s ease;
+      border-radius: 999px;
+      transition: width 0.25s ease;
+      flex-shrink: 0;
     }
-    .bar-fill.warn { background: #fbbf24; }
-    .bar-fill.crit { background: #f87171; }
+    .seg-sys  { background: #9ca3af; }
+    .seg-tool { background: #a78bfa; }
+    .seg-msg  { background: #3b82f6; }
+    .seg-out  { background: #34d399; }
+
     .mode-btn {
       all: unset;
       cursor: pointer;
@@ -282,17 +338,119 @@
       line-height: 1;
       padding: 2px 5px;
       border-radius: 4px;
-      color: #94a3b8;
-      background: rgba(148, 163, 184, 0.12);
+      color: #9ca3af;
+      background: rgba(255, 255, 255, 0.07);
       transition: background 0.12s, color 0.12s;
     }
     .mode-btn:hover {
-      background: rgba(148, 163, 184, 0.26);
-      color: #f1f5f9;
+      background: rgba(255, 255, 255, 0.16);
+      color: #f9fafb;
+    }
+
+    /* ===== Popover Cards (matching clean dark IDE style) ===== */
+    .popover {
+      position: fixed;
+      z-index: 2147483647;
+      width: 282px;
+      padding: 14px 16px;
+      border-radius: 12px;
+      background: #1d1f24;
+      border: 1px solid rgba(255, 255, 255, 0.09);
+      box-shadow: 0 12px 34px rgba(0, 0, 0, 0.56), 0 0 0 1px rgba(0, 0, 0, 0.35);
+      color: #e5e7eb;
+      font-size: 13px;
+      line-height: 1.4;
+      user-select: none;
+      opacity: 0;
+      transform: translateY(4px);
+      pointer-events: none;
+      transition: opacity 0.14s ease, transform 0.14s ease;
+    }
+    .popover.open {
+      opacity: 1;
+      transform: translateY(0);
+      pointer-events: auto;
+    }
+    .pop-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .pop-title {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      font-weight: 600;
+      font-size: 13.5px;
+      color: #f3f4f6;
+    }
+    .pop-title-muted {
+      color: #9ca3af;
+      font-weight: 500;
+      font-size: 13.5px;
+    }
+    .pop-title-strong {
+      color: #f9fafb;
+      font-weight: 700;
+      margin-left: 5px;
+    }
+    .pop-head-val {
+      font-weight: 700;
+      font-size: 13.5px;
+      color: #f9fafb;
+      white-space: nowrap;
+    }
+    .pop-divider {
+      height: 1px;
+      background: rgba(255, 255, 255, 0.08);
+      margin: 10px 0;
+    }
+    .pop-rows {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .pop-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      font-size: 13px;
+    }
+    .pop-k {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      color: #9ca3af;
+    }
+    .pop-v {
+      color: #e5e7eb;
+      font-weight: 500;
+      white-space: nowrap;
+    }
+    .swatch {
+      width: 9px;
+      height: 9px;
+      border-radius: 2.5px;
+      flex-shrink: 0;
+      display: inline-block;
+    }
+    .pop-foot {
+      margin-top: 10px;
+      padding-top: 8px;
+      border-top: 1px solid rgba(255, 255, 255, 0.07);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      font-size: 11px;
+      color: #6b7280;
     }
     .hidden { display: none !important; }
   `;
 
+  // --- Inline Bar ---
   const line = el('div', 'line');
   const left = el('div', 'left');
   const right = el('div', 'right');
@@ -300,34 +458,190 @@
   const dot = el('span', 'dot');
   const noticeEl = el('span', 'hidden');
 
-  const tokSeg = el('span', 'seg');
-  const inPart = el('span', '');
-  inPart.append(el('span', 'c-dim', 'In '), el('span', 'c-in', '--'));
-  const outPart = el('span', '');
-  outPart.append(el('span', 'c-dim', ' · Out '), el('span', 'c-out', '--'));
-  const cachePart = el('span', '');
-  cachePart.append(el('span', 'c-dim', ' · Cache '), el('span', 'c-cache', '--'));
-  tokSeg.append(inPart, outPart, cachePart);
+  // Trigger 1: Token Usage summary
+  const tokTrigger = el('div', 'trigger');
+  const tokIcon = createCoinStackIcon(13);
+  const tokTotalEl = el('span', 'tok-total mono', '-- tok');
+  const tokHitEl = el('span', 'tok-hit mono', '');
+  tokTrigger.append(tokIcon, tokTotalEl, tokHitEl);
 
   const sep1 = el('span', 'sep', '|');
 
-  const ctxSeg = el('span', 'seg');
-  const ctxText = el('span', 'c-ctx', '--');
-  const barBg = el('span', 'bar-bg');
-  const barFill = el('span', 'bar-fill');
-  barBg.appendChild(barFill);
-  const ctxPct = el('span', '', '0%');
-  ctxSeg.append(el('span', 'c-dim', 'CTX'), ctxText, barBg, ctxPct);
+  // Trigger 2: Context Usage summary + mini multi-segment bar
+  const ctxTrigger = el('div', 'trigger');
+  const ctxLabelEl = el('span', '', '上下文');
+  const ctxPctInline = el('span', 'ctx-pct mono', '0%');
+  const miniBar = el('span', 'seg-bar mini');
+  const miniSys = el('span', 'seg-fill seg-sys');
+  const miniTool = el('span', 'seg-fill seg-tool');
+  const miniMsg = el('span', 'seg-fill seg-msg');
+  const miniOut = el('span', 'seg-fill seg-out');
+  miniBar.append(miniSys, miniTool, miniMsg, miniOut);
+  const ctxRatioInline = el('span', 'ctx-ratio mono', '--');
+  ctxTrigger.append(ctxLabelEl, ctxPctInline, miniBar, ctxRatioInline);
 
-  left.append(dot, noticeEl, tokSeg, sep1, ctxSeg);
+  left.append(dot, noticeEl, tokTrigger, sep1, ctxTrigger);
 
-  const stepEl = el('span', 'c-dim', '');
-  const modeBtn = el('button', 'mode-btn', state.followMode === 'url' ? 'URL' : 'AUTO');
+  const stepEl = el('span', 'c-dim mono', '');
+  const modeBtn = el('button', 'mode-btn mono', state.followMode === 'url' ? 'URL' : 'AUTO');
   modeBtn.title = '切换追踪：URL（跟随当前网页对话） / AUTO（本地最新活跃对话）';
   right.append(stepEl, modeBtn);
-
   line.append(left, right);
-  shadow.append(style, line);
+
+  // --- Popover Card 1: Token 用量 ---
+  const tokPop = el('div', 'popover');
+  const tokPopHead = el('div', 'pop-head');
+  const tokPopTitle = el('div', 'pop-title');
+  tokPopTitle.append(createCoinStackIcon(16), el('span', '', 'Token 用量'));
+  const tokPopTotal = el('div', 'pop-head-val mono', '0 tok');
+  tokPopHead.append(tokPopTitle, tokPopTotal);
+
+  const tokPopRows = el('div', 'pop-rows');
+  function makeKvRow(label, swatchCls) {
+    const row = el('div', 'pop-row');
+    const k = el('span', 'pop-k');
+    if (swatchCls) k.appendChild(el('span', `swatch ${swatchCls}`));
+    k.appendChild(el('span', '', label));
+    const v = el('span', 'pop-v mono', '--');
+    row.append(k, v);
+    return { row, v };
+  }
+
+  const rHit = makeKvRow('缓存命中');
+  const rUncached = makeKvRow('未缓存输入');
+  const rCacheRead = makeKvRow('缓存读取');
+  const rOutput = makeKvRow('输出');
+  tokPopRows.append(rHit.row, rUncached.row, rCacheRead.row, rOutput.row);
+
+  const tokPopFoot = el('div', 'pop-foot mono');
+  const tokPopFootL = el('span', '', '最近一步');
+  const tokPopFootR = el('span', '', '--');
+  tokPopFoot.append(tokPopFootL, tokPopFootR);
+
+  tokPop.append(tokPopHead, el('div', 'pop-divider'), tokPopRows, tokPopFoot);
+
+  // --- Popover Card 2: 上下文已用 ---
+  const ctxPop = el('div', 'popover');
+  const ctxPopHead = el('div', 'pop-head');
+  const ctxPopTitle = el('div', 'pop-title-muted');
+  const ctxPopPct = el('span', 'pop-title-strong mono', '0%');
+  ctxPopTitle.append(el('span', '', '上下文已用'), ctxPopPct);
+  const ctxPopRatio = el('div', 'pop-head-val mono', '~0 / 1M');
+  ctxPopHead.append(ctxPopTitle, ctxPopRatio);
+
+  const fullBar = el('div', 'seg-bar full');
+  const fullSys = el('span', 'seg-fill seg-sys');
+  const fullTool = el('span', 'seg-fill seg-tool');
+  const fullMsg = el('span', 'seg-fill seg-msg');
+  const fullOut = el('span', 'seg-fill seg-out');
+  fullBar.append(fullSys, fullTool, fullMsg, fullOut);
+
+  const ctxPopRows = el('div', 'pop-rows');
+  const rSys = makeKvRow('系统提示词', 'seg-sys');
+  const rToolDefs = makeKvRow('工具定义', 'seg-tool');
+  const rMsgs = makeKvRow('对话消息', 'seg-msg');
+  const rToolRes = makeKvRow('工具输出', 'seg-out');
+  ctxPopRows.append(rSys.row, rToolDefs.row, rMsgs.row, rToolRes.row);
+
+  ctxPop.append(ctxPopHead, fullBar, ctxPopRows);
+
+  shadow.append(style, line, tokPop, ctxPop);
+
+  // ---------------------------------------------------------------------------
+  // Popover Interaction (hover + click pin + viewport-safe positioning)
+  // ---------------------------------------------------------------------------
+
+  function clearHideTimer() {
+    if (state.hideTimer) {
+      clearTimeout(state.hideTimer);
+      state.hideTimer = 0;
+    }
+  }
+
+  function positionPopover(cardEl, triggerEl) {
+    const tr = triggerEl.getBoundingClientRect();
+    const vw = window.innerWidth || 800;
+    const vh = window.innerHeight || 600;
+    const cardW = 282;
+    const leftPx = Math.min(Math.max(8, tr.left), Math.max(8, vw - cardW - 8));
+    const bottomPx = Math.max(12, vh - tr.top + 8);
+    cardEl.style.left = `${Math.round(leftPx)}px`;
+    cardEl.style.bottom = `${Math.round(bottomPx)}px`;
+    cardEl.style.top = 'auto';
+  }
+
+  function showPopover(which) {
+    clearHideTimer();
+    state.activeCard = which;
+    const showTok = which === 'tok';
+    const showCtx = which === 'ctx';
+
+    tokTrigger.classList.toggle('active', showTok);
+    ctxTrigger.classList.toggle('active', showCtx);
+
+    if (showTok) positionPopover(tokPop, tokTrigger);
+    if (showCtx) positionPopover(ctxPop, ctxTrigger);
+
+    tokPop.classList.toggle('open', showTok);
+    ctxPop.classList.toggle('open', showCtx);
+  }
+
+  function hideAllPopovers(force = false) {
+    clearHideTimer();
+    if (!force && state.pinnedCard) {
+      showPopover(state.pinnedCard);
+      return;
+    }
+    state.activeCard = null;
+    state.pinnedCard = null;
+    tokTrigger.classList.remove('active');
+    ctxTrigger.classList.remove('active');
+    tokPop.classList.remove('open');
+    ctxPop.classList.remove('open');
+  }
+
+  function scheduleHide() {
+    clearHideTimer();
+    if (state.pinnedCard) return;
+    state.hideTimer = setTimeout(() => hideAllPopovers(false), 140);
+  }
+
+  function bindPopoverTrigger(which, triggerEl, popEl) {
+    triggerEl.addEventListener('mouseenter', () => {
+      if (!state.lastPayload || state.lastPayload.status !== 'ok') return;
+      showPopover(which);
+    });
+    triggerEl.addEventListener('mouseleave', scheduleHide);
+    popEl.addEventListener('mouseenter', clearHideTimer);
+    popEl.addEventListener('mouseleave', scheduleHide);
+
+    triggerEl.addEventListener('click', (e) => {
+      e.stopPropagation();
+      if (!state.lastPayload || state.lastPayload.status !== 'ok') return;
+      if (state.pinnedCard === which) {
+        hideAllPopovers(true);
+      } else {
+        state.pinnedCard = which;
+        showPopover(which);
+      }
+    });
+  }
+
+  bindPopoverTrigger('tok', tokTrigger, tokPop);
+  bindPopoverTrigger('ctx', ctxTrigger, ctxPop);
+
+  document.addEventListener('click', (e) => {
+    if (!state.pinnedCard && !state.activeCard) return;
+    const path = e.composedPath ? e.composedPath() : [];
+    if (path.includes(host)) return;
+    hideAllPopovers(true);
+  });
+
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && (state.pinnedCard || state.activeCard)) {
+      hideAllPopovers(true);
+    }
+  });
 
   modeBtn.addEventListener('click', (e) => {
     e.stopPropagation();
@@ -394,7 +708,6 @@
       if (HINT_RE.test(hint)) score += 5000;
       if (node === document.activeElement || node.contains(document.activeElement)) score += 800;
 
-      // Strong signal: model selector button sits inside the same composer card
       let anc = node.parentElement;
       for (let i = 0; i < 7 && anc; i++, anc = anc.parentElement) {
         const btns = anc.querySelectorAll('button, [role="button"], [role="combobox"]');
@@ -435,7 +748,6 @@
 
     for (let depth = 0; depth < 9 && cur && cur !== document.body && cur !== document.documentElement; depth++) {
       const rect = cur.getBoundingClientRect();
-      // Stop climbing if container spans most of the viewport height (chat pane / page shell)
       if (rect.height > Math.min(520, vh * 0.65)) break;
 
       const btns = cur.querySelectorAll('button, [role="button"], [role="combobox"]');
@@ -446,7 +758,6 @@
 
       const cs = getComputedStyle(cur);
       if (hasModelBtn && hasVisualBox(cs)) {
-        // Keep the tightest bordered/rounded box that wraps BOTH input and model selector
         if (!bestWithModelBtn) bestWithModelBtn = cur;
       } else if (btns.length >= 1 && hasVisualBox(cs)) {
         bestCard = cur;
@@ -479,6 +790,7 @@
   function detachWhenNoComposer() {
     state.mountMode = 'none';
     state.anchorCard = null;
+    hideAllPopovers(true);
     if (host.isConnected) host.remove();
     scheduleMountCheck(900);
   }
@@ -542,10 +854,22 @@
   // ---------------------------------------------------------------------------
 
   function setMetricsVisible(show) {
-    tokSeg.classList.toggle('hidden', !show);
+    tokTrigger.classList.toggle('hidden', !show);
     sep1.classList.toggle('hidden', !show);
-    ctxSeg.classList.toggle('hidden', !show);
+    ctxTrigger.classList.toggle('hidden', !show);
     noticeEl.classList.toggle('hidden', show);
+    if (!show) hideAllPopovers(true);
+  }
+
+  function setBarSegment(node, tokens, limit, minPx) {
+    if (!tokens || tokens <= 0 || !limit) {
+      node.style.display = 'none';
+      node.style.width = '0%';
+      return;
+    }
+    const pct = Math.min(100, (tokens / limit) * 100);
+    node.style.display = 'block';
+    node.style.width = `max(${minPx}px, ${pct.toFixed(2)}%)`;
   }
 
   function renderOffline(errText) {
@@ -579,36 +903,65 @@
     setMetricsVisible(true);
     dot.className = 'dot live';
     const modelName = data.modelDisplay || data.model || 'Unknown';
-    dot.title = `${connLabel} · 上次响应模型: ${modelName}${data.title ? '\n' + data.title : ''}\nCID: ${data.cid}`;
+    dot.title = `${connLabel} · ${modelName}${data.title ? '\n' + data.title : ''}\nCID: ${data.cid}`;
 
     const ctx = data.context || { tokens: 0, limit: 1048576, percent: 0 };
     const sess = data.session || {};
     const step = data.lastStep || {};
+    const bd = ctx.breakdown || {
+      systemPrompt: Math.round((ctx.tokens || 0) * 0.2),
+      toolDefs: Math.round((ctx.tokens || 0) * 0.12),
+      messages: Math.round((ctx.tokens || 0) * 0.68),
+      toolResults: 0,
+    };
 
-    inPart.lastChild.textContent = fmtTokens(sess.inputTokens);
-    inPart.title = `累计新增输入(未缓存): ${fmtExact(sess.inputTokens)}\n累计总输入(含缓存): ${fmtExact(sess.promptTokens)}`;
+    const totalTok = Number(sess.totalTokens) || (sess.inputTokens || 0) + (sess.cacheReadTokens || 0) + (sess.outputTokens || 0);
+    const hitRounded = Math.round(Number(sess.cacheHitRate) || 0);
+    const ctxPctDisplay = ctx.percent >= 10 || ctx.percent === 0 ? `${Math.round(ctx.percent)}%` : `${ctx.percent.toFixed(1)}%`;
+    const limitStr = fmtLimit(ctx.limit);
+    const ctxUsedStr = fmtShort(ctx.tokens, true);
 
-    outPart.lastChild.textContent = fmtTokens(sess.outputTokens);
-    outPart.title = `累计输出: ${fmtExact(sess.outputTokens)} tokens\n总调用次数: ${data.plannerSteps || 0}`;
+    // Inline summary bar
+    tokTotalEl.textContent = `${fmtShort(totalTok, true)} tok`;
+    tokHitEl.textContent = `${hitRounded}% 缓存`;
 
-    cachePart.lastChild.textContent = `${fmtTokens(sess.cacheReadTokens)} (${sess.cacheHitRate || 0}%)`;
-    cachePart.title = `累计缓存命中读取: ${fmtExact(sess.cacheReadTokens)} tokens\n平均缓存命中率: ${sess.cacheHitRate || 0}%`;
+    ctxPctInline.textContent = ctxPctDisplay;
+    ctxRatioInline.textContent = `~${ctxUsedStr} / ${limitStr}`;
 
-    ctxText.textContent = `${fmtTokens(ctx.tokens)}/${fmtTokens(ctx.limit)}`;
-    ctxPct.textContent = `${ctx.percent}%`;
-    ctxSeg.title = `当前上下文精确值: ${fmtExact(ctx.tokens)} / ${fmtExact(ctx.limit)} tokens`;
-
-    const pct = Math.min(100, Math.max(0, ctx.percent || 0));
-    barFill.style.width = pct > 0 ? `max(2px, ${pct}%)` : '0%';
-    barFill.className = pct >= 85 ? 'bar-fill crit' : pct >= 60 ? 'bar-fill warn' : 'bar-fill';
+    setBarSegment(miniSys, bd.systemPrompt, ctx.limit, 2);
+    setBarSegment(miniTool, bd.toolDefs, ctx.limit, 2);
+    setBarSegment(miniMsg, bd.messages, ctx.limit, 2);
+    setBarSegment(miniOut, bd.toolResults, ctx.limit, 2);
 
     stepEl.textContent = `#${data.lastStepIndex || 0}`;
-    stepEl.title =
-      `最近一步 (Step #${step.stepIndex || 0})\n` +
-      `新增输入: ${fmtExact(step.inputTokens)}\n` +
-      `缓存读取: ${fmtExact(step.cacheReadTokens)}\n` +
-      `输出: ${fmtExact(step.outputTokens)}\n` +
-      `本步命中率: ${step.cacheHitRate || 0}%`;
+
+    // Popover Card 1: Token 用量
+    tokPopTotal.textContent = `${fmtExact(totalTok)} tok`;
+    rHit.v.textContent = `${hitRounded}%`;
+    rUncached.v.textContent = `${fmtExact(sess.inputTokens)} tok`;
+    rCacheRead.v.textContent = `${fmtExact(sess.cacheReadTokens)} tok`;
+    rOutput.v.textContent = `${fmtExact(sess.outputTokens)} tok`;
+    tokPopFootL.textContent = `最近一步 (#${step.stepIndex || data.lastStepIndex || 0})`;
+    tokPopFootR.textContent = `+${fmtShort(step.inputTokens, true)} 输 · ${fmtShort(step.cacheReadTokens, true)} 缓 · ${fmtShort(step.outputTokens, true)} 出`;
+
+    // Popover Card 2: 上下文已用
+    ctxPopPct.textContent = ctxPctDisplay;
+    ctxPopRatio.textContent = `~${ctxUsedStr} / ${limitStr}`;
+
+    setBarSegment(fullSys, bd.systemPrompt, ctx.limit, 4);
+    setBarSegment(fullTool, bd.toolDefs, ctx.limit, 4);
+    setBarSegment(fullMsg, bd.messages, ctx.limit, 4);
+    setBarSegment(fullOut, bd.toolResults, ctx.limit, 4);
+
+    rSys.v.textContent = `~${fmtShort(bd.systemPrompt, true)}`;
+    rToolDefs.v.textContent = `~${fmtShort(bd.toolDefs, true)}`;
+    rMsgs.v.textContent = `~${fmtShort(bd.messages, true)}`;
+    if (bd.toolResults > 0) {
+      rToolRes.row.classList.remove('hidden');
+      rToolRes.v.textContent = `~${fmtShort(bd.toolResults, true)}`;
+    } else {
+      rToolRes.row.classList.add('hidden');
+    }
   }
 
   // ---------------------------------------------------------------------------
@@ -742,7 +1095,6 @@
     else if (!state.ws) connectWebSocket();
   }
 
-  // Hook SPA navigation inside the iframe as well
   const origPushState = history.pushState;
   history.pushState = function (...args) {
     const ret = origPushState.apply(this, args);
@@ -762,7 +1114,6 @@
     syncConversationId(false);
   }, 1500);
 
-  // Boot & observe SPA re-renders inside the UI iframe
   function boot() {
     if (!document.body) {
       setTimeout(boot, 150);
@@ -778,7 +1129,11 @@
     });
     mo.observe(document.body, { childList: true, subtree: true });
 
-    window.addEventListener('resize', () => scheduleMountCheck(200));
+    window.addEventListener('resize', () => {
+      scheduleMountCheck(200);
+      if (state.activeCard === 'tok') positionPopover(tokPop, tokTrigger);
+      if (state.activeCard === 'ctx') positionPopover(ctxPop, ctxTrigger);
+    });
     setTimeout(ensureMountedUnderComposer, 800);
     setTimeout(ensureMountedUnderComposer, 2000);
   }

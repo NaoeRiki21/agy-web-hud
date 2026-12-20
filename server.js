@@ -101,6 +101,16 @@ function readConversationTitle(cid) {
  */
 const convCache = new Map();
 
+function estimateTextTokens(str) {
+  if (!str || typeof str !== 'string') return 0;
+  let cjk = 0;
+  for (let i = 0; i < str.length; i++) {
+    if (str.charCodeAt(i) > 0x7f) cjk++;
+  }
+  const ascii = str.length - cjk;
+  return Math.round(ascii / 3.8 + cjk * 0.7);
+}
+
 function createEmptyConvState(cid, filePath) {
   return {
     cid,
@@ -119,6 +129,10 @@ function createEmptyConvState(cid, filePath) {
     totalCacheReadTokens: 0,
     totalCacheCreationTokens: 0,
     totalOutputTokens: 0,
+    firstStepContext: 0,
+    firstUserEstTokens: 0,
+    estMessageTokens: 0,
+    estToolTokens: 0,
     lastStep: null,
     updatedAt: null,
   };
@@ -131,14 +145,21 @@ function transcriptPathFor(cid) {
 function parseLineIntoState(state, rawLine) {
   const line = rawLine.trim();
   if (!line) return false;
-  // Fast pre-filter: skip large tool outputs that never contain token fields
-  const hasTokenKey =
+
+  const isPlanner =
+    line.includes('"PLANNER_RESPONSE"') ||
     line.includes('"input_tokens"') ||
     line.includes('"output_tokens"') ||
     line.includes('"cache_read_tokens"') ||
-    line.includes('"cache_read_input_tokens"') ||
-    line.includes('"PLANNER_RESPONSE"');
-  if (!hasTokenKey) return false;
+    line.includes('"cache_read_input_tokens"');
+
+  const isUser = !isPlanner && line.includes('"USER_INPUT"');
+  const isToolOrSys =
+    !isPlanner &&
+    !isUser &&
+    (line.includes('"GENERIC"') || line.includes('"SYSTEM_MESSAGE"') || line.includes('"ERROR_MESSAGE"'));
+
+  if (!isPlanner && !isUser && !isToolOrSys) return false;
 
   let obj;
   try {
@@ -151,6 +172,26 @@ function parseLineIntoState(state, rawLine) {
     state.lastStepIndex = obj.step_index;
   }
 
+  const mediaWeight = Array.isArray(obj.media) ? obj.media.length * 320 : 0;
+
+  if (obj.type === 'USER_INPUT') {
+    const t = estimateTextTokens(obj.content) + mediaWeight;
+    state.estMessageTokens += t;
+    if (obj.step_index === 0 && state.firstUserEstTokens === 0) {
+      state.firstUserEstTokens = t;
+    }
+    return false;
+  }
+
+  if (obj.type === 'GENERIC' || obj.type === 'SYSTEM_MESSAGE' || obj.type === 'ERROR_MESSAGE') {
+    const t = estimateTextTokens(obj.content) + mediaWeight;
+    state.estToolTokens += t;
+    if (obj.step_index === 0 && state.firstUserEstTokens === 0) {
+      state.firstUserEstTokens = t;
+    }
+    return false;
+  }
+
   const hasUsage =
     obj.type === 'PLANNER_RESPONSE' ||
     'input_tokens' in obj ||
@@ -159,6 +200,13 @@ function parseLineIntoState(state, rawLine) {
     'cache_read_input_tokens' in obj;
 
   if (!hasUsage) return false;
+
+  if (obj.content) {
+    state.estMessageTokens += estimateTextTokens(obj.content);
+  }
+  if (Array.isArray(obj.tool_calls) && obj.tool_calls.length > 0) {
+    state.estToolTokens += estimateTextTokens(JSON.stringify(obj.tool_calls));
+  }
 
   const inputTokens = toNonNegInt(obj.input_tokens);
   const cacheReadTokens = toNonNegInt(
@@ -195,6 +243,9 @@ function parseLineIntoState(state, rawLine) {
   }
 
   const stepPromptTotal = inputTokens + cacheReadTokens + cacheCreationTokens;
+  if (state.firstStepContext === 0 && stepPromptTotal > 0) {
+    state.firstStepContext = stepPromptTotal;
+  }
   const stepCacheHitRate =
     stepPromptTotal > 0 ? Number(((cacheReadTokens / stepPromptTotal) * 100).toFixed(1)) : 0;
 
@@ -374,6 +425,24 @@ function buildPayload(requestedCid) {
   const contextPercent =
     contextLimit > 0 ? Number(Math.min(100, (contextTokens / contextLimit) * 100).toFixed(1)) : 0;
 
+  // Estimate context composition (scaled so all parts sum cleanly to contextTokens)
+  const rawBase = Math.max(0, state.firstStepContext - state.firstUserEstTokens);
+  const baseOverhead = Math.min(contextTokens, rawBase);
+  const systemPromptEst = Math.round(baseOverhead * 0.6);
+  const toolDefsEst = Math.max(0, baseOverhead - systemPromptEst);
+  const dynamicCtx = Math.max(0, contextTokens - baseOverhead);
+  const rawDynSum = state.estMessageTokens + state.estToolTokens;
+  let messagesEst = 0;
+  let toolResultsEst = 0;
+  if (dynamicCtx > 0) {
+    if (rawDynSum > 0) {
+      messagesEst = Math.round(dynamicCtx * (state.estMessageTokens / rawDynSum));
+      toolResultsEst = Math.max(0, dynamicCtx - messagesEst);
+    } else {
+      messagesEst = dynamicCtx;
+    }
+  }
+
   return {
     ok: true,
     status: 'ok',
@@ -389,6 +458,12 @@ function buildPayload(requestedCid) {
       tokens: contextTokens,
       limit: contextLimit,
       percent: contextPercent,
+      breakdown: {
+        systemPrompt: systemPromptEst,
+        toolDefs: toolDefsEst,
+        messages: messagesEst,
+        toolResults: toolResultsEst,
+      },
     },
     session: {
       inputTokens: state.totalInputTokens,
