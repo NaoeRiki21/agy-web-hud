@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         agy-web-hud (Antigravity Remote Control Token HUD)
 // @namespace    https://antigravity.google.com/
-// @version      3.2.0
-// @description  原生嵌入 Antigravity Remote Control 输入框下方，支持悬停/点击弹出「Token 用量」与「上下文已用分段占比」双详单卡片
+// @version      3.3.0
+// @description  原生嵌入 Antigravity Remote Control 输入框下方，支持 5 分钟 Prompt Cache 倒计时与「Token 用量 / 上下文分段占比」双详单卡片
 // @author       NaoeRiki21
 // @license      MIT
 // @match        https://antigravity.google.com/*
@@ -103,6 +103,7 @@
   const HTTP_BASE = `http://${SERVER_HOST}:${SERVER_PORT}`;
   const WS_BASE = `ws://${SERVER_HOST}:${SERVER_PORT}/ws`;
   const STORE_FOLLOW = 'agy_web_hud_mode_v1'; // 'url' | 'auto'
+  const CACHE_TTL_MS = 5 * 60 * 1000;
 
   const state = {
     followMode: GM_getValue(STORE_FOLLOW, 'url') === 'auto' ? 'auto' : 'url',
@@ -116,6 +117,7 @@
     reconnectTimer: null,
     lastRev: '',
     lastPayload: null,
+    lastActivityMs: 0,
     mountMode: 'none',
     anchorCard: null,
     activeCard: null, // 'tok' | 'ctx' | null
@@ -293,6 +295,10 @@
     }
     .tok-total { color: #e5e7eb; font-weight: 600; }
     .tok-hit { color: #34d399; font-weight: 600; font-size: 11px; }
+    .ttl { font-size: 11px; font-weight: 600; }
+    .ttl.fresh { color: #34d399; }
+    .ttl.soon  { color: #fbbf24; }
+    .ttl.exp   { color: #6b7280; font-weight: 500; }
     .ctx-pct { color: #e5e7eb; font-weight: 600; }
     .ctx-ratio { color: #9ca3af; font-size: 11px; }
     .c-dim { color: #6b7280; }
@@ -351,7 +357,8 @@
     .popover {
       position: fixed;
       z-index: 2147483647;
-      width: 282px;
+      width: 324px;
+      max-width: calc(100vw - 16px);
       padding: 14px 16px;
       border-radius: 12px;
       background: #1d1f24;
@@ -443,9 +450,10 @@
       display: flex;
       align-items: center;
       justify-content: space-between;
-      gap: 8px;
+      gap: 10px;
       font-size: 11px;
       color: #6b7280;
+      white-space: nowrap;
     }
     .hidden { display: none !important; }
   `;
@@ -458,12 +466,13 @@
   const dot = el('span', 'dot');
   const noticeEl = el('span', 'hidden');
 
-  // Trigger 1: Token Usage summary
+  // Trigger 1: Token Usage summary + 5m cache TTL countdown
   const tokTrigger = el('div', 'trigger');
   const tokIcon = createCoinStackIcon(13);
   const tokTotalEl = el('span', 'tok-total mono', '-- tok');
   const tokHitEl = el('span', 'tok-hit mono', '');
-  tokTrigger.append(tokIcon, tokTotalEl, tokHitEl);
+  const tokTtlEl = el('span', 'ttl exp mono', '');
+  tokTrigger.append(tokIcon, tokTotalEl, tokHitEl, tokTtlEl);
 
   const sep1 = el('span', 'sep', '|');
 
@@ -508,10 +517,11 @@
   }
 
   const rHit = makeKvRow('缓存命中');
+  const rTtl = makeKvRow('缓存倒计时');
   const rUncached = makeKvRow('未缓存输入');
   const rCacheRead = makeKvRow('缓存读取');
   const rOutput = makeKvRow('输出');
-  tokPopRows.append(rHit.row, rUncached.row, rCacheRead.row, rOutput.row);
+  tokPopRows.append(rHit.row, rTtl.row, rUncached.row, rCacheRead.row, rOutput.row);
 
   const tokPopFoot = el('div', 'pop-foot mono');
   const tokPopFootL = el('span', '', '最近一步');
@@ -562,7 +572,7 @@
     const tr = triggerEl.getBoundingClientRect();
     const vw = window.innerWidth || 800;
     const vh = window.innerHeight || 600;
-    const cardW = 282;
+    const cardW = Math.min(324, vw - 16);
     const leftPx = Math.min(Math.max(8, tr.left), Math.max(8, vw - cardW - 8));
     const bottomPx = Math.max(12, vh - tr.top + 8);
     cardEl.style.left = `${Math.round(leftPx)}px`;
@@ -872,8 +882,38 @@
     node.style.width = `max(${minPx}px, ${pct.toFixed(2)}%)`;
   }
 
+  function updateCacheCountdown() {
+    if (!state.lastPayload || state.lastPayload.status !== 'ok' || !state.lastActivityMs) {
+      tokTtlEl.textContent = '';
+      rTtl.v.textContent = '--';
+      rTtl.v.className = 'pop-v mono';
+      return;
+    }
+    const elapsed = Math.max(0, Date.now() - state.lastActivityMs);
+    const remainMs = CACHE_TTL_MS - elapsed;
+    if (remainMs <= 0) {
+      tokTtlEl.textContent = '⏱已过期';
+      tokTtlEl.className = 'ttl exp mono';
+      tokTtlEl.title = '距上次模型响应已超 5 分钟，Prompt Cache 可能已过期；上下文较大时建议 /compact 或新开对话';
+      rTtl.v.textContent = '可能已过期';
+      rTtl.v.className = 'pop-v mono ttl exp';
+      return;
+    }
+    const totalSec = Math.ceil(remainMs / 1000);
+    const mins = Math.floor(totalSec / 60);
+    const secs = String(totalSec % 60).padStart(2, '0');
+    const timeStr = `${mins}:${secs}`;
+    const level = totalSec <= 60 ? 'soon' : 'fresh';
+    tokTtlEl.textContent = `⏱${timeStr}`;
+    tokTtlEl.className = `ttl ${level} mono`;
+    tokTtlEl.title = `Prompt Cache 预计剩余有效期 ${timeStr}（按 5 分钟 TTL 估算）`;
+    rTtl.v.textContent = `${timeStr}（5m TTL）`;
+    rTtl.v.className = `pop-v mono ttl ${level}`;
+  }
+
   function renderOffline(errText) {
     state.transport = 'offline';
+    state.lastActivityMs = 0;
     dot.className = 'dot off';
     dot.title = '离线';
     setMetricsVisible(false);
@@ -936,13 +976,17 @@
     stepEl.textContent = `#${data.lastStepIndex || 0}`;
 
     // Popover Card 1: Token 用量
+    const stepTs = Date.parse(step.createdAt || '') || Date.parse(data.updatedAt || '') || Number(data.mtimeMs) || 0;
+    state.lastActivityMs = stepTs;
+    updateCacheCountdown();
+
     tokPopTotal.textContent = `${fmtExact(totalTok)} tok`;
     rHit.v.textContent = `${hitRounded}%`;
     rUncached.v.textContent = `${fmtExact(sess.inputTokens)} tok`;
     rCacheRead.v.textContent = `${fmtExact(sess.cacheReadTokens)} tok`;
     rOutput.v.textContent = `${fmtExact(sess.outputTokens)} tok`;
     tokPopFootL.textContent = `最近一步 (#${step.stepIndex || data.lastStepIndex || 0})`;
-    tokPopFootR.textContent = `+${fmtShort(step.inputTokens, true)} 输 · ${fmtShort(step.cacheReadTokens, true)} 缓 · ${fmtShort(step.outputTokens, true)} 出`;
+    tokPopFootR.textContent = `+${fmtShort(step.inputTokens, true)} 入 · ${fmtShort(step.cacheReadTokens, true)} 缓 · ${fmtShort(step.outputTokens, true)} 出`;
 
     // Popover Card 2: 上下文已用
     ctxPopPct.textContent = ctxPctDisplay;
@@ -1113,6 +1157,7 @@
     requestTopCid();
     syncConversationId(false);
   }, 1500);
+  setInterval(updateCacheCountdown, 1000);
 
   function boot() {
     if (!document.body) {
